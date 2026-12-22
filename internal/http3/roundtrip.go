@@ -8,7 +8,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptrace"
+	"net/textproto"
 	"strconv"
+	"strings"
 	"sync"
 
 	"golang.org/x/net/http/httpguts"
@@ -16,7 +19,7 @@ import (
 )
 
 type roundTripState struct {
-	cc *ClientConn
+	cc *clientConn
 	st *stream
 
 	// Request body, provided by the caller.
@@ -28,6 +31,8 @@ type roundTripState struct {
 	// Response.Body, provided to the caller.
 	respBody io.ReadCloser
 
+	trace *httptrace.ClientTrace
+
 	errOnce sync.Once
 	err     error
 }
@@ -37,15 +42,21 @@ type roundTripState struct {
 func (rt *roundTripState) abort(err error) error {
 	rt.errOnce.Do(func() {
 		rt.err = err
+
+		rt.cc.mu.Lock()
+		rt.cc.active--
+		rt.cc.mu.Unlock()
+		rt.cc.maybeCallStateHook()
+
 		switch e := err.(type) {
 		case *connectionError:
 			rt.cc.abort(e)
 		case *streamError:
-			rt.st.stream.CloseRead()
-			rt.st.stream.Reset(uint64(e.code))
+			rt.st.CloseRead()
+			rt.st.Reset(uint64(e.code))
 		default:
-			rt.st.stream.CloseRead()
-			rt.st.stream.Reset(uint64(errH3NoError))
+			rt.st.CloseRead()
+			rt.st.Reset(uint64(errH3NoError))
 		}
 	})
 	return rt.err
@@ -60,16 +71,54 @@ func (rt *roundTripState) closeReqBody() {
 	}
 }
 
+// TODO: Set up the rest of the hooks that might be in rt.trace.
+func (rt *roundTripState) maybeCallGot1xxResponse(status int, h http.Header) error {
+	if rt.trace == nil || rt.trace.Got1xxResponse == nil {
+		return nil
+	}
+	return rt.trace.Got1xxResponse(status, textproto.MIMEHeader(h))
+}
+
+func (rt *roundTripState) maybeCallGot100Continue() {
+	if rt.trace == nil || rt.trace.Got100Continue == nil {
+		return
+	}
+	rt.trace.Got100Continue()
+}
+
+func (rt *roundTripState) maybeCallWait100Continue() {
+	if rt.trace == nil || rt.trace.Wait100Continue == nil {
+		return
+	}
+	rt.trace.Wait100Continue()
+}
+
 // RoundTrip sends a request on the connection.
-func (cc *ClientConn) RoundTrip(req *http.Request) (_ *http.Response, err error) {
+func (cc *clientConn) RoundTrip(req *http.Request) (_ *http.Response, err error) {
+	cc.mu.Lock()
+	if cc.reserved > 0 {
+		cc.reserved--
+	}
+	cc.active++
+	cc.mu.Unlock()
+
 	// Each request gets its own QUIC stream.
 	st, err := newConnStream(req.Context(), cc.qconn, streamTypeRequest)
 	if err != nil {
+		cc.mu.Lock()
+		cc.active--
+		cc.mu.Unlock()
+		cc.maybeCallStateHook()
 		return nil, err
 	}
 	rt := &roundTripState{
-		cc: cc,
-		st: st,
+		cc:      cc,
+		st:      st,
+		trace:   httptrace.ContextClientTrace(req.Context()),
+		reqBody: req.Body,
+	}
+	if rt.reqBody == nil {
+		rt.reqBody = http.NoBody
 	}
 	defer func() {
 		if err != nil {
@@ -81,6 +130,7 @@ func (cc *ClientConn) RoundTrip(req *http.Request) (_ *http.Response, err error)
 	st.stream.SetReadContext(req.Context())
 	st.stream.SetWriteContext(req.Context())
 
+	addedGzip := httpcommon.IsRequestGzip(req.Method, req.Header, cc.tr.tr1.DisableCompression)
 	headers := cc.enc.encode(func(yield func(itype indexType, name, value string)) {
 		_, err = httpcommon.EncodeHeaders(req.Context(), httpcommon.EncodeHeadersParam{
 			Request: httpcommon.Request{
@@ -91,7 +141,7 @@ func (cc *ClientConn) RoundTrip(req *http.Request) (_ *http.Response, err error)
 				Trailer:             req.Trailer,
 				ActualContentLength: actualContentLength(req),
 			},
-			AddGzipHeader:         false, // TODO: add when appropriate
+			AddGzipHeader:         addedGzip,
 			PeerMaxHeaderListSize: 0,
 			DefaultUserAgent:      "Go-http-client/3",
 		}, func(name, value string) {
@@ -113,7 +163,9 @@ func (cc *ClientConn) RoundTrip(req *http.Request) (_ *http.Response, err error)
 
 	var bodyAndTrailerWritten bool
 	is100ContinueReq := httpguts.HeaderValuesContainsToken(req.Header["Expect"], "100-continue")
-	if !is100ContinueReq && !bodyAndTrailerWritten {
+	if is100ContinueReq {
+		rt.maybeCallWait100Continue()
+	} else {
 		bodyAndTrailerWritten = true
 		go cc.writeBodyAndTrailer(rt, req)
 	}
@@ -131,10 +183,14 @@ func (cc *ClientConn) RoundTrip(req *http.Request) (_ *http.Response, err error)
 				return nil, err
 			}
 
-			if statusCode >= 100 && statusCode < 199 {
-				// TODO: Handle 1xx responses.
+			// TODO: Handle 1xx responses.
+			if isInfoStatus(statusCode) {
+				if err := rt.maybeCallGot1xxResponse(statusCode, h); err != nil {
+					return nil, err
+				}
 				switch statusCode {
 				case 100:
+					rt.maybeCallGot100Continue()
 					if is100ContinueReq && !bodyAndTrailerWritten {
 						bodyAndTrailerWritten = true
 						go cc.writeBodyAndTrailer(rt, req)
@@ -178,7 +234,13 @@ func (cc *ClientConn) RoundTrip(req *http.Request) (_ *http.Response, err error)
 				Trailer:       trailer,
 				Body:          (*transportResponseBody)(rt),
 			}
-			// TODO: Automatic Content-Type: gzip decoding.
+			if addedGzip && strings.EqualFold(h.Get("Content-Encoding"), "gzip") {
+				resp.Body = &gzipReader{body: resp.Body}
+				h.Del("Content-Encoding")
+				h.Del("Content-Length")
+				resp.ContentLength = -1
+				resp.Uncompressed = true
+			}
 			return resp, nil
 		case frameTypePushPromise:
 			if err := cc.handlePushPromise(st); err != nil {
@@ -206,23 +268,21 @@ func actualContentLength(req *http.Request) int64 {
 
 // writeBodyAndTrailer handles writing the body and trailer for a given
 // request, if any. This function will close the write direction of the stream.
-func (cc *ClientConn) writeBodyAndTrailer(rt *roundTripState, req *http.Request) {
+func (cc *clientConn) writeBodyAndTrailer(rt *roundTripState, req *http.Request) {
 	defer rt.closeReqBody()
 
 	declaredTrailer := req.Trailer.Clone()
 
-	rt.reqBody = req.Body
 	rt.reqBodyWriter.st = rt.st
 	rt.reqBodyWriter.remain = actualContentLength(req)
 	rt.reqBodyWriter.flush = true
 	rt.reqBodyWriter.name = "request"
 	rt.reqBodyWriter.trailer = req.Trailer
 	rt.reqBodyWriter.enc = &cc.enc
-	if req.Body == nil {
-		rt.reqBody = http.NoBody
-	}
 
-	_, err := io.Copy(&rt.reqBodyWriter, rt.reqBody)
+	if _, err := io.Copy(&rt.reqBodyWriter, rt.reqBody); err != nil {
+		rt.abort(err)
+	}
 	// Get rid of any trailer that was not declared beforehand, before we
 	// close the request body which will cause the trailer headers to be
 	// written.
@@ -231,11 +291,7 @@ func (cc *ClientConn) writeBodyAndTrailer(rt *roundTripState, req *http.Request)
 			delete(req.Trailer, name)
 		}
 	}
-	if closeErr := rt.reqBodyWriter.Close(); err == nil {
-		err = closeErr
-	}
-	// Something went wrong writing the body.
-	if err != nil {
+	if err := rt.reqBodyWriter.Close(); err != nil {
 		rt.abort(err)
 	}
 }
@@ -259,7 +315,7 @@ func (b *transportResponseBody) Close() error {
 	rt.closeReqBody()
 	// Close the request stream, since we're done with the request.
 	// Reset closes the sending half of the stream.
-	rt.st.stream.Reset(uint64(errH3NoError))
+	rt.st.Reset(uint64(errH3NoError))
 	// respBody.Close is responsible for closing the receiving half.
 	err := rt.respBody.Close()
 	if err == nil {
@@ -308,12 +364,15 @@ func parseResponseContentLength(method string, statusCode int, h http.Header) (i
 	return int64(contentLen), nil
 }
 
-func (cc *ClientConn) handleHeaders(st *stream) (statusCode int, h http.Header, err error) {
+func (cc *clientConn) handleHeaders(st *stream) (statusCode int, h http.Header, err error) {
 	haveStatus := false
 	cookie := ""
 	// Issue #71374: Consider tracking the never-indexed status of headers
 	// with the N bit set in their QPACK encoding.
 	err = cc.dec.decode(st, func(_ indexType, name, value string) error {
+		if !httpguts.ValidHeaderFieldValue(value) {
+			return &streamError{errH3MessageError, "invalid field value"}
+		}
 		switch {
 		case name == ":status":
 			if haveStatus {
@@ -341,6 +400,9 @@ func (cc *ClientConn) handleHeaders(st *stream) (statusCode int, h http.Header, 
 				cookie += "; " + value
 			}
 		default:
+			if !validWireHeaderFieldName(name) {
+				return &streamError{errH3MessageError, "invalid field name"}
+			}
 			if h == nil {
 				h = make(http.Header)
 			}
@@ -375,7 +437,7 @@ func (cc *ClientConn) handleHeaders(st *stream) (statusCode int, h http.Header, 
 	return statusCode, h, err
 }
 
-func (cc *ClientConn) handlePushPromise(st *stream) error {
+func (cc *clientConn) handlePushPromise(st *stream) error {
 	// "A client MUST treat receipt of a PUSH_PROMISE frame that contains a
 	// larger push ID than the client has advertised as a connection error of H3_ID_ERROR."
 	// https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.5-5

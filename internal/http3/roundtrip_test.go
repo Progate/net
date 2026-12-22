@@ -6,9 +6,15 @@ package http3
 
 import (
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptrace"
+	"net/textproto"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -25,7 +31,7 @@ func TestRoundTripSimple(t *testing.T) {
 		req.Header["User-Agent"] = nil
 		rt := tc.roundTrip(req)
 		st := tc.wantStream(streamTypeRequest)
-		st.wantHeaders(http.Header{
+		st.wantSomeHeaders(http.Header{
 			":authority": []string{"example.tld"},
 			":method":    []string{"GET"},
 			":path":      []string{"/"},
@@ -181,22 +187,49 @@ func TestRoundTripMalformedResponses(t *testing.T) {
 	}{{
 		name: "duplicate :status",
 		respHeader: http.Header{
-			":status": []string{"200", "204"},
+			":status": {"200", "204"},
 		},
 	}, {
 		name: "unparsable :status",
 		respHeader: http.Header{
-			":status": []string{"frogpants"},
+			":status": {"frogpants"},
 		},
 	}, {
 		name: "undefined pseudo-header",
 		respHeader: http.Header{
-			":status":  []string{"200"},
-			":unknown": []string{"x"},
+			":status":  {"200"},
+			":unknown": {"x"},
 		},
 	}, {
 		name:       "no :status",
 		respHeader: http.Header{},
+	}, {
+		name: "header name with control character",
+		respHeader: http.Header{
+			":status":             {"200"},
+			"name\nevilinjection": {"Value"},
+		},
+	}, {
+		name: "header name with uppercase character",
+		respHeader: http.Header{
+			":status": {"200"},
+			"nAme":    {"Value"},
+		},
+	}, {
+		name:       "pseudo-header name with control character",
+		respHeader: http.Header{":status\nevilinjection": {"200"}},
+	}, {
+		name:       "pseudo-header name with uppercase character",
+		respHeader: http.Header{":stAtus": {"200"}},
+	}, {
+		name: "header value with control character",
+		respHeader: http.Header{
+			":status": {"200"},
+			"name":    {"Value\nEvilInjection"},
+		},
+	}, {
+		name:       "pseudo-header value with control character",
+		respHeader: http.Header{":status": {"200\nEvilInjection"}},
 	}} {
 		synctestSubtest(t, test.name, func(t *testing.T) {
 			tc := newTestClientConn(t)
@@ -206,7 +239,7 @@ func TestRoundTripMalformedResponses(t *testing.T) {
 			rt := tc.roundTrip(req)
 			st := tc.wantStream(streamTypeRequest)
 			st.wantHeaders(nil)
-			st.writeHeaders(test.respHeader)
+			st.writeHeadersRaw(test.respHeader)
 			rt.wantError("malformed response")
 		})
 	}
@@ -354,13 +387,27 @@ func TestRoundTripRequestBodyErrorAfterHeaders(t *testing.T) {
 
 func TestRoundTripExpect100Continue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		var callCount1xx, callCount100, callCount100Wait int
+		trace := &httptrace.ClientTrace{
+			Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+				callCount1xx++
+				return nil
+			},
+			Got100Continue: func() {
+				callCount100++
+			},
+			Wait100Continue: func() {
+				callCount100Wait++
+			},
+		}
+
 		tc := newTestClientConn(t)
 		tc.greet()
 		clientBody := []byte("client's body that will be sent later")
 		serverBody := []byte("server's body")
 
 		// Client sends an Expect: 100-continue request.
-		req, _ := http.NewRequest("PUT", "https://example.tld/", bytes.NewBuffer(clientBody))
+		req, _ := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), "GET", "https://example.tld/", bytes.NewBuffer(clientBody))
 		req.Header = http.Header{"Expect": {"100-continue"}}
 		rt := tc.roundTrip(req)
 		st := tc.wantStream(streamTypeRequest)
@@ -382,21 +429,40 @@ func TestRoundTripExpect100Continue(t *testing.T) {
 			":status": []string{"200"},
 		})
 		st.writeData(serverBody)
-		st.stream.stream.CloseWrite()
+		st.CloseWrite()
 
 		// Client receives the response from server.
 		rt.wantStatus(200)
 		rt.wantBody(serverBody)
+
+		gotCount := []int{callCount1xx, callCount100, callCount100Wait}
+		if !slices.Equal(gotCount, []int{1, 1, 1}) {
+			t.Errorf("Got1xxResponse, Got100Continue, and Wait100Continue was called %v times respectively, want [1 1 1]", gotCount)
+		}
 	})
 }
 
 func TestRoundTripExpect100ContinueRejected(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		var callCount1xx, callCount100, callCount100Wait int
+		trace := &httptrace.ClientTrace{
+			Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+				callCount1xx++
+				return nil
+			},
+			Got100Continue: func() {
+				callCount100++
+			},
+			Wait100Continue: func() {
+				callCount100Wait++
+			},
+		}
+
 		tc := newTestClientConn(t)
 		tc.greet()
 
 		// Client sends an Expect: 100-continue request.
-		req, _ := http.NewRequest("PUT", "https://example.tld/", bytes.NewBufferString("client's body"))
+		req, _ := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), "GET", "https://example.tld/", bytes.NewBufferString("client's body"))
 		req.Header = http.Header{"Expect": {"100-continue"}}
 		rt := tc.roundTrip(req)
 		st := tc.wantStream(streamTypeRequest)
@@ -412,10 +478,15 @@ func TestRoundTripExpect100ContinueRejected(t *testing.T) {
 		st.wantIdle("client does not send its body without getting status 100")
 		serverBody := []byte("server's body")
 		st.writeData(serverBody)
-		st.stream.stream.CloseWrite()
+		st.CloseWrite()
 
 		rt.wantStatus(200)
 		rt.wantBody(serverBody)
+
+		gotCount := []int{callCount1xx, callCount100, callCount100Wait}
+		if !slices.Equal(gotCount, []int{0, 0, 1}) {
+			t.Errorf("Got1xxResponse, Got100Continue, and Wait100Continue was called %v times respectively, want [0 0 1]", gotCount)
+		}
 	})
 }
 
@@ -447,7 +518,7 @@ func TestRoundTripReadRespWithNoBody(t *testing.T) {
 		st.writeHeaders(http.Header{
 			":status": {"200"},
 		})
-		st.stream.stream.CloseWrite()
+		st.CloseWrite()
 		rt.wantStatus(200)
 		st.wantClosed("request is complete")
 
@@ -459,7 +530,7 @@ func TestRoundTripReadRespWithNoBody(t *testing.T) {
 		st.wantHeaders(nil)
 		st.writeHeaders(http.Header{
 			":status":        {"200"},
-			"Content-Length": {"0"},
+			"content-length": {"0"},
 		})
 		rt.wantStatus(200)
 		st.wantClosed("request is complete")
@@ -472,7 +543,7 @@ func TestRoundTripReadRespWithNoBody(t *testing.T) {
 		st.wantHeaders(nil)
 		st.writeHeaders(http.Header{
 			":status":        {"200"},
-			"Content-Length": {"1000"},
+			"content-length": {"1000"},
 		})
 		rt.wantStatus(200)
 		st.wantClosed("request is complete")
@@ -488,13 +559,15 @@ func TestRoundTripWriteTrailer(t *testing.T) {
 		req, _ = http.NewRequest("POST", "https://example.tld/", io.MultiReader(
 			testReader{readFunc: func(_ []byte) (int, error) {
 				req.Trailer["Client-Trailer-A"] = []string{"valuea"}
-				req.Trailer["Undeclared-Trailer"] = []string{"undeclared"} // Should be ignored.
+				// Transport should not send undeclared trailer.
+				req.Trailer["Undeclared-Trailer"] = []string{"undeclared"}
 				return 0, io.EOF
 			}},
 			strings.NewReader("a body"),
 			testReader{readFunc: func(_ []byte) (int, error) {
 				req.Trailer["Client-Trailer-B"] = []string{"valueb"}
-				req.Trailer["Undeclared-Trailer"] = []string{"undeclared"} // Should be ignored.
+				// Transport should not send undeclared trailer.
+				req.Trailer["Undeclared-Trailer"] = []string{"undeclared"}
 				return 0, io.EOF
 			}},
 		))
@@ -523,12 +596,14 @@ func TestRoundTripWriteTrailerNoBody(t *testing.T) {
 		req, _ = http.NewRequest("POST", "https://example.tld/", io.MultiReader(
 			testReader{readFunc: func(_ []byte) (int, error) {
 				req.Trailer["Client-Trailer-A"] = []string{"valuea"}
-				req.Trailer["Undeclared-Trailer"] = []string{"undeclared"} // Should be ignored.
+				// Transport should not send undeclared trailer.
+				req.Trailer["Undeclared-Trailer"] = []string{"undeclared"}
 				return 0, io.EOF
 			}},
 			testReader{readFunc: func(_ []byte) (int, error) {
 				req.Trailer["Client-Trailer-B"] = []string{"valueb"}
-				req.Trailer["Undeclared-Trailer"] = []string{"undeclared"} // Should be ignored.
+				// Transport should not send undeclared trailer.
+				req.Trailer["Undeclared-Trailer"] = []string{"undeclared"}
 				return 0, io.EOF
 			}},
 		))
@@ -560,15 +635,15 @@ func TestRoundTripReadTrailer(t *testing.T) {
 		st.wantHeaders(nil)
 		st.writeHeaders(http.Header{
 			":status": {"200"},
-			"Trailer": {"Server-Trailer-A, Server-Trailer-B", "server-trailer-c"}, // Should be canonicalized.
+			"trailer": {"Server-Trailer-A, Server-Trailer-B", "server-trailer-c"}, // Should be canonicalized.
 		})
 		body := []byte("body from server")
 		st.writeData(body)
 		st.writeHeaders(http.Header{
-			"Server-Trailer-A": {"valuea"},
+			"server-trailer-a": {"valuea"},
 			// Note that Server-Trailer-B is skipped.
-			"Server-Trailer-C":   {"valuec"},
-			"Undeclared-Trailer": {"undeclared"}, // Should be ignored.
+			"server-trailer-c":   {"valuec"},
+			"undeclared-trailer": {"undeclared"},
 		})
 
 		rt.wantStatus(200)
@@ -586,6 +661,8 @@ func TestRoundTripReadTrailer(t *testing.T) {
 			"Server-Trailer-A": {"valuea"},
 			"Server-Trailer-B": nil,
 			"Server-Trailer-C": {"valuec"},
+			// Transport should accept undeclared trailers.
+			"Undeclared-Trailer": {"undeclared"},
 		})
 		st.wantClosed("request is complete")
 	})
@@ -604,14 +681,14 @@ func TestRoundTripReadTrailerNoBody(t *testing.T) {
 		st.wantHeaders(nil)
 		st.writeHeaders(http.Header{
 			":status":        {"200"},
-			"Content-Length": {"0"},
-			"Trailer":        {"Server-Trailer-A, Server-Trailer-B", "server-trailer-c"}, // Should be canonicalized.
+			"content-length": {"0"},
+			"trailer":        {"Server-Trailer-A, Server-Trailer-B", "server-trailer-c"}, // Should be canonicalized.
 		})
 		st.writeHeaders(http.Header{
-			"Server-Trailer-A": {"valuea"},
+			"server-trailer-a": {"valuea"},
 			// Note that Server-Trailer-B is skipped.
-			"Server-Trailer-C":   {"valuec"},
-			"Undeclared-Trailer": {"undeclared"}, // Should be ignored.
+			"server-trailer-c":   {"valuec"},
+			"undeclared-trailer": {"undeclared"},
 		})
 
 		rt.wantStatus(200)
@@ -629,7 +706,311 @@ func TestRoundTripReadTrailerNoBody(t *testing.T) {
 			"Server-Trailer-A": {"valuea"},
 			"Server-Trailer-B": nil,
 			"Server-Trailer-C": {"valuec"},
+			// Transport should accept undeclared trailers.
+			"Undeclared-Trailer": {"undeclared"},
 		})
 		st.wantClosed("request is complete")
+	})
+}
+
+func TestRoundTrip103EarlyHints(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		firstHeader := http.Header{
+			":status": {"103"},
+			"Link":    {"</style.css>; rel=preload; as=style"},
+		}
+		secondHeader := http.Header{
+			":status": {"103"},
+			"Link":    {"</style.css>; rel=preload; as=style", "</script.js>; rel=preload; as=script"},
+		}
+
+		var respCounter int
+		trace := &httptrace.ClientTrace{
+			Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+				var wantHeader textproto.MIMEHeader
+				switch respCounter {
+				case 0:
+					wantHeader = textproto.MIMEHeader(firstHeader)
+				case 1:
+					wantHeader = textproto.MIMEHeader(secondHeader)
+				default:
+					t.Error("Unexpected 1xx response")
+				}
+				wantHeader.Del(":status")
+				if !reflect.DeepEqual(header, wantHeader) {
+					t.Errorf("got %v early hints header, want %v", header, wantHeader)
+				}
+				respCounter++
+				return nil
+			},
+		}
+		req, _ := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), "GET", "https://example.tld/", nil)
+
+		tc := newTestClientConn(t)
+		tc.greet()
+		rt := tc.roundTrip(req)
+		st := tc.wantStream(streamTypeRequest)
+
+		st.wantHeaders(nil)
+		st.writeHeaders(firstHeader)
+		st.writeHeaders(secondHeader)
+
+		st.writeHeaders(http.Header{
+			":status": {"200"},
+		})
+		body := []byte("some body")
+		st.writeData(body)
+		st.CloseWrite()
+
+		rt.wantStatus(200)
+		rt.wantBody(body)
+		st.wantClosed("request is complete")
+	})
+}
+
+func TestRoundTripGzipEnabled(t *testing.T) {
+	tests := []struct {
+		name     string
+		explicit bool
+	}{
+		{
+			name:     "transparent",
+			explicit: false,
+		},
+		{
+			name:     "explicit",
+			explicit: true,
+		},
+	}
+	for _, tt := range tests {
+		synctestSubtest(t, tt.name, func(t *testing.T) {
+			tc := newTestClientConn(t)
+			tc.greet()
+
+			req, _ := http.NewRequest("GET", "https://example.tld/", nil)
+			if tt.explicit {
+				req.Header.Set("Accept-Encoding", "gzip")
+			}
+			rt := tc.roundTrip(req)
+			st := tc.wantStream(streamTypeRequest)
+
+			// Verify that client sends Accept-Encoding: gzip.
+			st.wantSomeHeaders(http.Header{
+				"Accept-Encoding": []string{"gzip"},
+			})
+
+			// Server responds with gzip.
+			var buf bytes.Buffer
+			gw := gzip.NewWriter(&buf)
+			gw.Write([]byte("hello world"))
+			gw.Close()
+			st.writeHeaders(http.Header{
+				":status":          []string{"200"},
+				"content-encoding": []string{"gzip"},
+				"content-length":   []string{strconv.Itoa(buf.Len())},
+			})
+			st.writeData(buf.Bytes())
+			st.CloseWrite()
+
+			rt.wantStatus(200)
+
+			if tt.explicit {
+				// When user explicitly sets gzip, the server response should
+				// be given as is.
+				rt.wantBody(buf.Bytes())
+				resp, err := rt.result()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if resp.Header.Get("Content-Encoding") != "gzip" {
+					t.Errorf("Content-Encoding = %q, want gzip", resp.Header.Get("Content-Encoding"))
+				}
+				if resp.Header.Get("Content-Length") != strconv.Itoa(buf.Len()) {
+					t.Errorf("Content-Length = %q, want %d", resp.Header.Get("Content-Length"), buf.Len())
+				}
+				if resp.ContentLength != int64(buf.Len()) {
+					t.Errorf("ContentLength = %d, want %d", resp.ContentLength, buf.Len())
+				}
+				if resp.Uncompressed {
+					t.Errorf("Uncompressed = true, want false")
+				}
+			} else {
+				// When gzip is transparently set, we automatically decode the
+				// response body, and make sure stale information about the
+				// gzip content length and encoding are updated.
+				rt.wantBody([]byte("hello world"))
+				resp, err := rt.result()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if resp.Header.Get("Content-Encoding") != "" {
+					t.Errorf("Content-Encoding = %q, want empty", resp.Header.Get("Content-Encoding"))
+				}
+				if resp.Header.Get("Content-Length") != "" {
+					t.Errorf("Content-Length = %q, want empty", resp.Header.Get("Content-Length"))
+				}
+				if resp.ContentLength != -1 {
+					t.Errorf("ContentLength = %d, want -1", resp.ContentLength)
+				}
+				if !resp.Uncompressed {
+					t.Errorf("Uncompressed = false, want true")
+				}
+			}
+		})
+	}
+}
+
+func TestRoundTripGzipDisabled(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(tc *testClientConn, req *http.Request, wantHeaders http.Header)
+	}{
+		{
+			name: "explicitly disabled",
+			setup: func(tc *testClientConn, req *http.Request, wantHeaders http.Header) {
+				tc.tr.tr1.DisableCompression = true
+			},
+		},
+		{
+			name: "HEAD request",
+			setup: func(tc *testClientConn, req *http.Request, wantHeaders http.Header) {
+				req.Method = "HEAD"
+				wantHeaders.Set(":method", "HEAD")
+			},
+		},
+		{
+			name: "contains Range header",
+			setup: func(tc *testClientConn, req *http.Request, wantHeaders http.Header) {
+				req.Header.Set("Range", "bytes=0-10")
+				wantHeaders.Set("Range", "bytes=0-10")
+			},
+		},
+		{
+			name: "contains Accept-Encoding-identity header",
+			setup: func(tc *testClientConn, req *http.Request, wantHeaders http.Header) {
+				req.Header.Set("Accept-Encoding", "identity")
+				wantHeaders.Set("Accept-Encoding", "identity")
+			},
+		},
+	}
+	for _, tt := range tests {
+		synctestSubtest(t, tt.name, func(t *testing.T) {
+			tc := newTestClientConn(t)
+			req, _ := http.NewRequest("GET", "https://example.tld/", nil)
+			wantHeaders := http.Header{
+				":authority": []string{"example.tld"},
+				":method":    []string{"GET"},
+				":path":      []string{"/"},
+				":scheme":    []string{"https"},
+				"User-Agent": []string{"Go-http-client/3"},
+			}
+			tt.setup(tc, req, wantHeaders)
+			tc.greet()
+
+			rt := tc.roundTrip(req)
+			st := tc.wantStream(streamTypeRequest)
+
+			// Verify that client does not send Accept-Encoding: gzip.
+			st.wantHeaders(wantHeaders)
+
+			st.writeHeaders(http.Header{
+				":status": []string{"200"},
+			})
+			rt.wantStatus(200)
+		})
+	}
+}
+
+func TestRoundTripGzipWithTrailers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc := newTestClientConn(t)
+		tc.greet()
+
+		req, _ := http.NewRequest("GET", "https://example.tld/", nil)
+		rt := tc.roundTrip(req)
+		st := tc.wantStream(streamTypeRequest)
+
+		// Verify that client sends Accept-Encoding: gzip.
+		st.wantSomeHeaders(http.Header{
+			"Accept-Encoding": []string{"gzip"},
+		})
+
+		// Server responds with gzip and trailer declaration.
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		gw.Write([]byte("hello world"))
+		gw.Close()
+		st.writeHeaders(http.Header{
+			":status":          []string{"200"},
+			"content-encoding": []string{"gzip"},
+			"trailer":          []string{"Server-Trailer-A"},
+		})
+		st.writeData(buf.Bytes())
+		st.writeHeaders(http.Header{
+			"server-trailer-a": {"valuea"},
+		})
+		st.CloseWrite()
+
+		rt.wantStatus(200)
+		rt.wantTrailers(http.Header{
+			"Server-Trailer-A": nil,
+		})
+		rt.wantBody([]byte("hello world"))
+		rt.wantTrailers(http.Header{
+			"Server-Trailer-A": {"valuea"},
+		})
+		st.wantClosed("request is complete")
+	})
+}
+
+func TestRoundTripGzipConcurrentCloseAndRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc := newTestClientConn(t)
+		tc.greet()
+
+		req, _ := http.NewRequest("GET", "https://example.tld/", nil)
+		rt := tc.roundTrip(req)
+		st := tc.wantStream(streamTypeRequest)
+
+		// Verify that client sends Accept-Encoding: gzip.
+		st.wantSomeHeaders(http.Header{
+			"Accept-Encoding": []string{"gzip"},
+		})
+
+		// Server responds with gzip.
+		st.writeHeaders(http.Header{
+			":status":          []string{"200"},
+			"content-encoding": []string{"gzip"},
+		})
+		rt.wantStatus(200)
+
+		resp, err := rt.result()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Read from the response body in a goroutine while it is empty.
+		// This will block indefinitely.
+		readErrCh := make(chan error, 1)
+		go func() {
+			var p [10]byte
+			_, err := resp.Body.Read(p[:])
+			readErrCh <- err
+		}()
+		synctest.Wait()
+
+		if err := resp.Body.Close(); err != nil {
+			t.Fatalf("Body.Close() = %v", err)
+		}
+		synctest.Wait()
+
+		select {
+		case err := <-readErrCh:
+			if err == nil {
+				t.Error("Read returned nil error, want error")
+			}
+		default:
+			t.Error("Read did not unblock on Close")
+		}
 	})
 }

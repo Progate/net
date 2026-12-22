@@ -5,11 +5,14 @@
 package http3
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"reflect"
 	"slices"
 	"strconv"
@@ -83,13 +86,129 @@ func TestServerHeader(t *testing.T) {
 		reqStream.writeHeaders(requestHeader(http.Header{
 			"header-from-client": {"that", "should", "be", "echoed"},
 		}))
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{
 			":status":            {"204"},
 			"Header-From-Client": {"that", "should", "be", "echoed"},
 		})
 		reqStream.wantClosed("request is complete")
 	})
+}
+
+func TestServerHeaderSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Test-Header", "original")
+			w.WriteHeader(200)
+			w.Header().Set("X-Test-Header", "modified")
+			w.Write([]byte("body"))
+		}))
+		tc := ts.connect()
+		tc.greet()
+
+		reqStream := tc.newStream(streamTypeRequest)
+		reqStream.writeHeaders(requestHeader(nil))
+		reqStream.wantSomeHeaders(http.Header{
+			":status":       {"200"},
+			"X-Test-Header": {"original"},
+		})
+		reqStream.wantData([]byte("body"))
+		reqStream.wantClosed("request is complete")
+	})
+}
+
+func TestServerHeaderInvalid(t *testing.T) {
+	tests := []struct {
+		name      string
+		header    http.Header
+		wantError bool
+	}{
+		{
+			name:      "header name with control character",
+			header:    http.Header{"name\nevilinjection": {"Value"}},
+			wantError: true,
+		},
+		{
+			name:      "header name with uppercase character",
+			header:    http.Header{"nAme": {"Value"}},
+			wantError: true,
+		},
+		{
+			name:      "pseudo-header name with control character",
+			header:    http.Header{":path\nevilinjection": {"Value"}},
+			wantError: true,
+		},
+		{
+			name:      "pseudo-header name with uppercase character",
+			header:    http.Header{":meThod": {"Value"}},
+			wantError: true,
+		},
+		{
+			name:      "header value with control character",
+			header:    http.Header{"name": {"Value\nEvilInjection"}},
+			wantError: true,
+		},
+		{
+			name:      "pseudo-header value with control character",
+			header:    http.Header{":method": {"Value\nEvilInjection"}},
+			wantError: true,
+		},
+		{
+			name:      "connection header name",
+			header:    http.Header{"connection": {"foo"}},
+			wantError: true,
+		},
+		{
+			name:      "keep-alive header name",
+			header:    http.Header{"Keep-Alive": {"foo"}},
+			wantError: true,
+		},
+		{
+			name:      "proxy-connection header name",
+			header:    http.Header{"proxy-connection": {"foo"}},
+			wantError: true,
+		},
+		{
+			name:      "transfer-encoding header name",
+			header:    http.Header{"transfer-encoding": {"foo"}},
+			wantError: true,
+		},
+		{
+			name:      "upgrade header name",
+			header:    http.Header{"upgrade": {"foo"}},
+			wantError: true,
+		},
+		{
+			name:      "te header name",
+			header:    http.Header{"te": {"foo"}},
+			wantError: true,
+		},
+		{
+			name:      "te header name with trailers value",
+			header:    http.Header{"te": {"trailers"}},
+			wantError: false,
+		},
+	}
+	for _, tt := range tests {
+		synctestSubtest(t, tt.name, func(t *testing.T) {
+			body := []byte("some data")
+			ts := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Write(body)
+			}))
+			tc := ts.connect()
+			tc.greet()
+
+			reqStream := tc.newStream(streamTypeRequest)
+			reqStream.writeHeadersRaw(requestHeader(tt.header))
+
+			if tt.wantError {
+				reqStream.wantError(quic.StreamErrorCode(errH3MessageError))
+			} else {
+				reqStream.wantHeaders(nil)
+				reqStream.wantData(body)
+				reqStream.wantClosed("request is complete")
+			}
+		})
+	}
 }
 
 func TestServerPseudoHeader(t *testing.T) {
@@ -130,15 +249,102 @@ func TestServerPseudoHeader(t *testing.T) {
 			":scheme":    {"https"},
 			":path":      {"/some/path?query=value&query2=value2#fragment"},
 		})
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{":status": {"321"}})
 		reqStream.wantClosed("request is complete")
 
 		reqStream = tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(http.Header{}) // Missing pseudo-header.
-		synctest.Wait()
 		reqStream.wantError(quic.StreamErrorCode(errH3MessageError))
 	})
+}
+
+func TestServerPseudoHeaderCount(t *testing.T) {
+	tests := []struct {
+		name      string
+		header    http.Header
+		wantError bool
+	}{
+		{
+			name: "missing method pseudo-header",
+			header: http.Header{
+				":scheme":    {"https"},
+				":path":      {"/"},
+				":authority": {"fake.tld:1234"},
+			},
+			wantError: true,
+		},
+		{
+			name: "valid pseudo-headers for non-CONNECT request",
+			header: http.Header{
+				":method": {"GET"},
+				":scheme": {"https"},
+				":path":   {"/"},
+			},
+			wantError: false,
+		},
+		{
+			name: "extraneous pseudo-headers for non-CONNECT request",
+			header: http.Header{
+				":method": {"GET", "GET"}, // Duplicate :method.
+				":scheme": {"https"},
+				":path":   {"/"},
+			},
+			wantError: true,
+		},
+		{
+			name: "missing pseudo-headers for non-CONNECT request",
+			header: http.Header{
+				":method": {"GET", "GET"},
+				":path":   {"/"},
+			},
+			wantError: true,
+		},
+		{
+			name: "valid pseudo-headers for CONNECT request",
+			header: http.Header{
+				":method":    {"CONNECT"},
+				":authority": {"fake.tld:1234"},
+			},
+			wantError: false,
+		},
+		{
+			name: "extraneous pseudo-headers for CONNECT request",
+			header: http.Header{
+				":method":    {"CONNECT"},
+				":authority": {"fake.tld:1234"},
+				":path":      {"/"}, // :path should be omitted.
+			},
+			wantError: true,
+		},
+		{
+			name: "missing pseudo-headers for CONNECT request",
+			header: http.Header{
+				":method": {"CONNECT"},
+			},
+			wantError: true,
+		},
+	}
+	for _, tt := range tests {
+		synctestSubtest(t, tt.name, func(t *testing.T) {
+			body := []byte("some data")
+			ts := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Write(body)
+			}))
+			tc := ts.connect()
+			tc.greet()
+
+			reqStream := tc.newStream(streamTypeRequest)
+			reqStream.writeHeaders(tt.header)
+
+			if tt.wantError {
+				reqStream.wantError(quic.StreamErrorCode(errH3MessageError))
+			} else {
+				reqStream.wantHeaders(nil)
+				reqStream.wantData(body)
+				reqStream.wantClosed("request is complete")
+			}
+		})
+	}
 }
 
 func TestServerInvalidHeader(t *testing.T) {
@@ -156,11 +362,51 @@ func TestServerInvalidHeader(t *testing.T) {
 
 		reqStream := tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(nil))
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{
 			":status":      {"200"},
 			"Valid-Name":   {"valid value"},
 			"Valid-Name-2": {"valid value 2"},
+		})
+		reqStream.wantClosed("request is complete")
+	})
+}
+
+func TestServerInvalidStatus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gotpanic := make(chan bool)
+		ts := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(gotpanic)
+			defer func() {
+				if e := recover(); e != nil {
+					got := fmt.Sprintf("%T, %v", e, e)
+					want := "string, invalid WriteHeader code 0"
+					if got != want {
+						t.Errorf("unexpected panic value:\n got: %v\nwant: %v\n", got, want)
+					}
+					gotpanic <- true
+					// Set an explicit 503. This also tests that the
+					// WriteHeader call panics before it recorded that an
+					// explicit value was set.
+					w.WriteHeader(503)
+
+					// Verify that writing invalid status will not panic if a
+					// status is already set anyways.
+					w.WriteHeader(0)
+				}
+			}()
+			w.WriteHeader(0) // Invalid. Will panic.
+		}))
+		tc := ts.connect()
+		tc.greet()
+
+		reqStream := tc.newStream(streamTypeRequest)
+		reqStream.writeHeaders(requestHeader(nil))
+		if !<-gotpanic {
+			t.Error("expected panic in handler")
+		}
+		synctest.Wait()
+		reqStream.wantSomeHeaders(http.Header{
+			":status": {"503"},
 		})
 		reqStream.wantClosed("request is complete")
 	})
@@ -183,8 +429,7 @@ func TestServerBody(t *testing.T) {
 		reqStream.writeHeaders(requestHeader(nil))
 		bodyContent := []byte("some body content that should be echoed")
 		reqStream.writeData(bodyContent)
-		reqStream.stream.stream.CloseWrite()
-		synctest.Wait()
+		reqStream.CloseWrite()
 		reqStream.wantSomeHeaders(http.Header{":status": {"200"}})
 		// Small multiple calls to Write will be coalesced into one DATA frame.
 		reqStream.wantData(append([]byte("/"), bodyContent...))
@@ -203,16 +448,40 @@ func TestServerHeadResponseNoBody(t *testing.T) {
 
 		reqStream := tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(nil))
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{":status": {"200"}})
 		reqStream.wantData(bodyContent)
 		reqStream.wantClosed("request is complete")
 
 		reqStream = tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(http.Header{":method": {http.MethodHead}}))
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{":status": {"200"}})
 		reqStream.wantClosed("request is complete")
+	})
+}
+
+func TestServerShutdownGoaway(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newTestServer(t, nil)
+
+		tc := ts.connect()
+		tc.greet()
+		tc.wantNotClosed("after initial connection handshake")
+
+		requestCount := int64(5)
+		for range requestCount {
+			tc.newStream(streamTypeRequest).writeHeaders(requestHeader(nil))
+		}
+
+		control := tc.wantStream(streamTypeControl)
+		control.wantSettings(nil)
+
+		shutdownComplete := make(chan any)
+		go func() {
+			ts.s.shutdown(t.Context())
+			shutdownComplete <- struct{}{}
+		}()
+		control.wantGoaway((requestCount - 1) * 4) // Request stream ID goes from 0, 4, 8, ...
+		<-shutdownComplete
 	})
 }
 
@@ -226,7 +495,6 @@ func TestServerHandlerEmpty(t *testing.T) {
 
 		reqStream := tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(nil))
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{":status": {"200"}})
 		reqStream.wantClosed("request is complete")
 	})
@@ -250,8 +518,6 @@ func TestServerHandlerFlushing(t *testing.T) {
 
 		reqStream := tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(nil))
-		synctest.Wait()
-
 		respBody := make([]byte, 100)
 
 		time.Sleep(time.Second)
@@ -292,7 +558,6 @@ func TestServerHandlerStreaming(t *testing.T) {
 
 		reqStream := tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(nil))
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{":status": {"200"}})
 
 		for _, data := range []string{"a", "bunch", "of", "things", "to", "stream"} {
@@ -365,7 +630,6 @@ func TestServerHandlerTrimsContentBody(t *testing.T) {
 
 			reqStream := tc.newStream(streamTypeRequest)
 			reqStream.writeHeaders(requestHeader(nil))
-			synctest.Wait()
 			reqStream.wantHeaders(nil)
 			reqStream.wantData(slices.Repeat([]byte("a"), wantWrittenLen))
 			reqStream.wantClosed("request is complete")
@@ -398,21 +662,19 @@ func TestServerExpect100Continue(t *testing.T) {
 		// Client sends an Expect: 100-continue request.
 		reqStream := tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(http.Header{
-			"Expect": {"100-continue"},
+			"expect": {"100-continue"},
 		}))
 
 		reqStream.wantIdle("stream is idle until server sends an HTTP 100 status")
 		streamIdle <- true
 		// Wait until server responds with HTTP status 100 before sending the
 		// body.
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{":status": {"100"}})
 		body := []byte("body that will be echoed back if we get status 100")
 		reqStream.writeData(body)
-		reqStream.stream.stream.CloseWrite()
+		reqStream.CloseWrite()
 
 		// Receive the server's response after sending the body.
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{":status": {"200"}})
 		reqStream.wantData(body)
 		reqStream.wantClosed("request is complete")
@@ -432,11 +694,10 @@ func TestServerExpect100ContinueRejected(t *testing.T) {
 		// Client sends an Expect: 100-continue request.
 		reqStream := tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(http.Header{
-			"Expect": {"100-continue"},
+			"expect": {"100-continue"},
 		}))
 
 		// Server rejects it.
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{":status": {"403"}})
 		reqStream.wantData(rejectBody)
 		reqStream.wantClosed("request is complete")
@@ -458,17 +719,16 @@ func TestServerNoExpect100ContinueAfterNormalResponse(t *testing.T) {
 		// Client sends an Expect: 100-continue request.
 		reqStream := tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(http.Header{
-			"Expect": {"100-continue"},
+			"expect": {"100-continue"},
 		}))
 		// Client sends a body prematurely. This should not happen, unless a
 		// client misbehaves. We do so here anyways so the server handler can
 		// read the request body without hanging, which would normally cause an
 		// HTTP 100 to be sent.
 		reqStream.writeData([]byte("some body"))
-		reqStream.stream.stream.CloseWrite()
+		reqStream.CloseWrite()
 
 		// Verify that no HTTP 100 was sent.
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{":status": {"200"}})
 		reqStream.wantClosed("request is complete")
 	})
@@ -490,8 +750,7 @@ func TestServerHandlerReadReqWithNoBody(t *testing.T) {
 		// client closes the write direction of the stream.
 		reqStream := tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(nil))
-		reqStream.stream.stream.CloseWrite()
-		synctest.Wait()
+		reqStream.CloseWrite()
 		reqStream.wantSomeHeaders(http.Header{":status": {"200"}})
 		reqStream.wantData(serverBody)
 		reqStream.wantClosed("request is complete")
@@ -500,9 +759,8 @@ func TestServerHandlerReadReqWithNoBody(t *testing.T) {
 		// client indicates a Content-Length of 0.
 		reqStream = tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(http.Header{
-			"Content-Length": {"0"},
+			"content-length": {"0"},
 		}))
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{":status": {"200"}})
 		reqStream.wantData(serverBody)
 		reqStream.wantClosed("request is complete")
@@ -537,15 +795,15 @@ func TestServerHandlerReadTrailer(t *testing.T) {
 
 		reqStream := tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(http.Header{
-			"Trailer": {"Client-Trailer-A, Client-Trailer-B"},
+			"trailer": {"Client-Trailer-A, Client-Trailer-B"},
 		}))
 		reqStream.writeData(body)
 		reqStream.writeHeaders(http.Header{
-			"Client-Trailer-A":   {"valuea"},
-			"Client-Trailer-B":   {"valueb"},
-			"Undeclared-Trailer": {"undeclared"}, // Undeclared trailer should be ignored.
+			"Client-Trailer-A": {"valuea"},
+			"Client-Trailer-B": {"valueb"},
+			// Server should not accept undeclared trailers.
+			"Undeclared-Trailer": {"undeclared"},
 		})
-		synctest.Wait()
 		reqStream.wantHeaders(nil)
 		reqStream.wantClosed("request is complete")
 	})
@@ -578,15 +836,15 @@ func TestServerHandlerReadTrailerNoBody(t *testing.T) {
 
 		reqStream := tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(http.Header{
-			"Trailer":        {"Client-Trailer-A, Client-Trailer-B"},
-			"Content-Length": {"0"},
+			"trailer":        {"Client-Trailer-A, Client-Trailer-B"},
+			"content-length": {"0"},
 		}))
 		reqStream.writeHeaders(http.Header{
-			"Client-Trailer-A":   {"valuea"},
-			"Client-Trailer-B":   {"valueb"},
-			"Undeclared-Trailer": {"undeclared"}, // Undeclared trailer should be ignored.
+			"Client-Trailer-A": {"valuea"},
+			"Client-Trailer-B": {"valueb"},
+			// Server should not accept undeclared trailers.
+			"Undeclared-Trailer": {"undeclared"},
 		})
-		synctest.Wait()
 		reqStream.wantHeaders(nil)
 		reqStream.wantClosed("request is complete")
 	})
@@ -603,22 +861,25 @@ func TestServerHandlerWriteTrailer(t *testing.T) {
 
 			w.Header().Set("server-trailer-a", "valuea") // Trailer header will be canonicalized.
 			w.Header().Set("Server-Trailer-C", "valuec") // skipping B
+			// Server should not send undeclared trailers, unless it has the
+			// magic "Trailer:" prefix.
 			w.Header().Set("Server-Trailer-Not-Declared", "should be omitted")
+			w.Header().Set("Trailer:Undeclared-Trailer-Exception", "should be sent")
 		}))
 		tc := ts.connect()
 		tc.greet()
 
 		reqStream := tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(nil))
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{
 			":status": {"200"},
 			"Trailer": {"Server-Trailer-A, Server-Trailer-B, Server-Trailer-C"},
 		})
 		reqStream.wantData(body)
 		reqStream.wantSomeHeaders(http.Header{
-			"Server-Trailer-A": {"valuea"},
-			"Server-Trailer-C": {"valuec"},
+			"Server-Trailer-A":             {"valuea"},
+			"Server-Trailer-C":             {"valuec"},
+			"Undeclared-Trailer-Exception": {"should be sent"},
 		})
 		reqStream.wantClosed("request is complete")
 	})
@@ -634,21 +895,24 @@ func TestServerHandlerWriteTrailerNoBody(t *testing.T) {
 
 			w.Header().Set("server-trailer-a", "valuea") // Trailer header will be canonicalized.
 			w.Header().Set("Server-Trailer-C", "valuec") // skipping B
+			// Server should not send undeclared trailers without "Trailer:"
+			// prefix.
 			w.Header().Set("Server-Trailer-Not-Declared", "should be omitted")
+			w.Header().Set("Trailer:undeclared-trailer-exception", "should be sent")
 		}))
 		tc := ts.connect()
 		tc.greet()
 
 		reqStream := tc.newStream(streamTypeRequest)
 		reqStream.writeHeaders(requestHeader(nil))
-		synctest.Wait()
 		reqStream.wantSomeHeaders(http.Header{
 			":status": {"200"},
 			"Trailer": {"Server-Trailer-A, Server-Trailer-B, Server-Trailer-C"},
 		})
 		reqStream.wantSomeHeaders(http.Header{
-			"Server-Trailer-A": {"valuea"},
-			"Server-Trailer-C": {"valuec"},
+			"Server-Trailer-A":             {"valuea"},
+			"Server-Trailer-C":             {"valuec"},
+			"Undeclared-Trailer-Exception": {"should be sent"},
 		})
 		reqStream.wantClosed("request is complete")
 	})
@@ -773,16 +1037,14 @@ func TestServerInfersHeaders(t *testing.T) {
 
 			if tt.does100Continue {
 				reqStream.writeHeaders(requestHeader(http.Header{
-					"Expect": {"100-continue"},
+					"expect": {"100-continue"},
 				}))
 				reqStream.wantIdle("stream is idle until server sends an HTTP 100 status")
 				streamIdle <- true
-				synctest.Wait()
 				reqStream.wantHeaders(http.Header{":status": {"100"}})
 			}
 
 			reqStream.writeHeaders(requestHeader(nil))
-			synctest.Wait()
 			tt.want.Add(":status", strconv.Itoa(tt.responseStatus))
 			reqStream.wantHeaders(tt.want)
 			if responseCanHaveBody(tt.responseStatus) {
@@ -841,7 +1103,6 @@ func TestServerBuffersBodyWrite(t *testing.T) {
 
 			reqStream := tc.newStream(streamTypeRequest)
 			reqStream.writeHeaders(requestHeader(nil))
-			synctest.Wait()
 			reqStream.wantHeaders(nil)
 			switch {
 			case tt.writeSize > defaultBodyBufferCap:
@@ -865,9 +1126,332 @@ func TestServerBuffersBodyWrite(t *testing.T) {
 	}
 }
 
+func TestServer103EarlyHints(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		body := []byte("some body")
+		ts := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h := w.Header()
+
+			h.Add("Content-Length", "123") // Must be ignored
+			h.Add("Link", "</style.css>; rel=preload; as=style")
+			h.Add("Link", "</script.js>; rel=preload; as=script")
+			w.WriteHeader(http.StatusEarlyHints)
+
+			h.Add("Link", "</foo.js>; rel=preload; as=script")
+			w.WriteHeader(http.StatusEarlyHints)
+
+			w.Write(body)                        // Implicitly sends status 200.
+			w.WriteHeader(http.StatusEarlyHints) // Should be a no-op.
+		}))
+		tc := ts.connect()
+		tc.greet()
+
+		reqStream := tc.newStream(streamTypeRequest)
+		reqStream.writeHeaders(requestHeader(nil))
+		reqStream.wantHeaders(http.Header{
+			":status": {"103"},
+			"Link": {
+				"</style.css>; rel=preload; as=style",
+				"</script.js>; rel=preload; as=script",
+			},
+		})
+		reqStream.wantHeaders(http.Header{
+			":status": {"103"},
+			"Link": {
+				"</style.css>; rel=preload; as=style",
+				"</script.js>; rel=preload; as=script",
+				"</foo.js>; rel=preload; as=script",
+			},
+		})
+		reqStream.wantSomeHeaders(http.Header{
+			":status":        {"200"},
+			"Content-Length": {"123"},
+		})
+		reqStream.wantData(body)
+		reqStream.wantClosed("request is complete")
+	})
+}
+
+func TestServer304NotModified(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotModified)
+			if _, err := w.Write([]byte("body should not be allowed")); !errors.Is(err, http.ErrBodyNotAllowed) {
+				t.Errorf("got %v error when calling Write after WriteHeader(304), want %v error", err, http.ErrBodyNotAllowed)
+			}
+		}))
+		tc := ts.connect()
+		tc.greet()
+
+		reqStream := tc.newStream(streamTypeRequest)
+		reqStream.writeHeaders(requestHeader(nil))
+		reqStream.wantSomeHeaders(http.Header{":status": {"304"}})
+		reqStream.wantClosed("request is complete")
+	})
+}
+
+func TestServerInvalidPathHeader(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		path string
+	}{{
+		name: "empty",
+		path: "",
+	}, {
+		name: "invalid char",
+		path: "\x00",
+	}, {
+		name: "absolute url",
+		path: "https://example.com/",
+	}} {
+		synctestSubtest(t, test.name, func(t *testing.T) {
+			ts := newTestServer(t, nil)
+			tc := ts.connect()
+			tc.greet()
+
+			reqStream := tc.newStream(streamTypeRequest)
+			reqStream.writeHeaders(requestHeader(http.Header{
+				":path": []string{test.path},
+			}))
+			reqStream.wantError(quic.StreamErrorCode(errH3MessageError))
+		})
+	}
+}
+
+func TestServerOptionsMethod(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		tc := ts.connect()
+		tc.greet()
+
+		reqStream := tc.newStream(streamTypeRequest)
+		reqStream.writeHeaders(requestHeader(http.Header{
+			":method": []string{"OPTIONS"},
+			":path":   []string{"*"},
+		}))
+		reqStream.wantSomeHeaders(http.Header{
+			":status": {"200"},
+		})
+	})
+}
+
+func TestServerPastWriteDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctl := http.NewResponseController(w)
+			io.WriteString(w, "one")
+			if err := ctl.Flush(); err != nil {
+				t.Errorf("Flush() = %v, want nil", err)
+			}
+			time.Sleep(time.Second) // T+1.
+			// Set past write deadline. Write should fail.
+			if err := ctl.SetWriteDeadline(time.Now().Add(-10 * time.Second)); err != nil {
+				t.Errorf("SetWriteDeadline() = %v, want nil", err)
+			}
+			var err error
+			_, err = io.WriteString(w, "x")
+			if err == nil {
+				err = ctl.Flush()
+			}
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("got write err %v, want %v", err, os.ErrDeadlineExceeded)
+			}
+
+			// Extending the write deadline after it's exceeded should have no effect (sticky).
+			if err := ctl.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+				t.Errorf("SetWriteDeadline() = %v, want nil", err)
+			}
+			_, err = io.WriteString(w, "x")
+			if err == nil {
+				err = ctl.Flush()
+			}
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("got write err %v (after extend), want %v", err, os.ErrDeadlineExceeded)
+			}
+		}))
+		tc := ts.connect()
+		tc.greet()
+
+		reqStream := tc.newStream(streamTypeRequest)
+		reqStream.writeHeaders(requestHeader(nil))
+		reqStream.wantSomeHeaders(http.Header{":status": {"200"}})
+		reqStream.wantData([]byte("one"))
+		time.Sleep(2 * time.Second) // T+2.
+		synctest.Wait()
+		reqStream.wantError(quic.StreamErrorCode(errH3RequestCancelled))
+	})
+}
+
+func TestServerFutureWriteDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctl := http.NewResponseController(w)
+			io.WriteString(w, "one")
+			if err := ctl.Flush(); err != nil {
+				t.Errorf("Flush() = %v, want nil", err)
+			}
+
+			// Set future deadline at T+1. Write should succeed.
+			if err := ctl.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Errorf("SetWriteDeadline() = %v, want nil", err)
+			}
+			io.WriteString(w, "two")
+			if err := ctl.Flush(); err != nil {
+				t.Errorf("Flush() = %v, want nil", err)
+			}
+
+			// Extend deadline to T+3, before it expires.
+			if err := ctl.SetWriteDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Errorf("SetWriteDeadline() = %v, want nil", err)
+			}
+			// Sleep till T+2. Write should succeed since the deadline is T+3.
+			time.Sleep(2 * time.Second)
+			io.WriteString(w, "three")
+			if err := ctl.Flush(); err != nil {
+				t.Errorf("Flush() = %v, want nil", err)
+			}
+
+			// Sleep till T+4. Write should fail since deadline is T+3.
+			time.Sleep(2 * time.Second)
+			var err error
+			_, err = io.WriteString(w, "x")
+			if err == nil {
+				err = ctl.Flush()
+			}
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("got write err %v, want %v", err, os.ErrDeadlineExceeded)
+			}
+
+			// Extending the write deadline after it's exceeded should have no effect (sticky).
+			if err := ctl.SetWriteDeadline(time.Time{}); err != nil {
+				t.Errorf("SetWriteDeadline() = %v, want nil", err)
+			}
+			_, err = io.WriteString(w, "x")
+			if err == nil {
+				err = ctl.Flush()
+			}
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("got write err %v (after extend), want %v", err, os.ErrDeadlineExceeded)
+			}
+		}))
+		tc := ts.connect()
+		tc.greet()
+
+		reqStream := tc.newStream(streamTypeRequest)
+		reqStream.writeHeaders(requestHeader(nil))
+		reqStream.wantSomeHeaders(http.Header{":status": {"200"}})
+		reqStream.wantData([]byte("one"))
+		reqStream.wantData([]byte("two"))
+		time.Sleep(3 * time.Second) // T+3. After "three" is written.
+		reqStream.wantData([]byte("three"))
+		time.Sleep(3 * time.Second) // T+6. After server exceeds deadline.
+		reqStream.wantError(quic.StreamErrorCode(errH3RequestCancelled))
+	})
+}
+
+func TestServerPastReadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctl := http.NewResponseController(w)
+			b := make([]byte, 3)
+			if _, err := io.ReadFull(r.Body, b); err != nil || string(b) != "one" {
+				t.Errorf("Read() got (%q, %v), want (%q, nil)", b, err, "one")
+			}
+			// Set past read deadline. Read should fail.
+			if err := ctl.SetReadDeadline(time.Now().Add(-10 * time.Second)); err != nil {
+				t.Errorf("SetReadDeadline() = %v, want nil", err)
+			}
+			_, err := io.ReadAll(r.Body)
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("got read err %v, want %v", err, os.ErrDeadlineExceeded)
+			}
+
+			// Extending the read deadline after it's exceeded should have no effect (sticky).
+			if err := ctl.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+				t.Errorf("SetReadDeadline() = %v, want nil", err)
+			}
+			_, err = io.ReadAll(r.Body)
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("got read err %v (after extend), want %v", err, os.ErrDeadlineExceeded)
+			}
+		}))
+		tc := ts.connect()
+		tc.greet()
+
+		reqStream := tc.newStream(streamTypeRequest)
+		reqStream.writeHeaders(requestHeader(nil))
+		reqStream.writeData([]byte("one"))
+		synctest.Wait()
+	})
+}
+
+func TestServerFutureReadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctl := http.NewResponseController(w)
+			b := make([]byte, 3)
+			if _, err := io.ReadFull(r.Body, b); err != nil || string(b) != "one" {
+				t.Errorf("Read() got (%q, %v), want (%q, nil)", b, err, "one")
+			}
+
+			// Set future deadline at T+2s. Read should succeed.
+			if err := ctl.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Errorf("SetReadDeadline() = %v, want nil", err)
+			}
+			b2 := make([]byte, 3)
+			if _, err := io.ReadFull(r.Body, b2); err != nil || string(b2) != "two" {
+				t.Errorf("Read() got (%q, %v), want (%q, nil)", b2, err, "two")
+			}
+
+			// Extend deadline to T+5s, before it expires.
+			if err := ctl.SetReadDeadline(time.Now().Add(4 * time.Second)); err != nil {
+				t.Errorf("SetReadDeadline() = %v, want nil", err)
+			}
+			// Sleep till T+3. Read should succeed since the deadline is T+5.
+			time.Sleep(2 * time.Second)
+			b3 := make([]byte, 5)
+			if _, err := io.ReadFull(r.Body, b3); err != nil || string(b3) != "three" {
+				t.Errorf("Read() got (%q, %v), want (%q, nil)", b3, err, "three")
+			}
+
+			// Sleep till T+6. Read should fail since deadline has passed.
+			time.Sleep(3 * time.Second)
+			_, err := io.ReadAll(r.Body)
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("got read err %v, want %v", err, os.ErrDeadlineExceeded)
+			}
+
+			// Extending the read deadline after it's exceeded should have no effect (sticky).
+			if err := ctl.SetReadDeadline(time.Time{}); err != nil {
+				t.Errorf("SetReadDeadline() = %v, want nil", err)
+			}
+			_, err = io.ReadAll(r.Body)
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("got read err %v (after extend), want %v", err, os.ErrDeadlineExceeded)
+			}
+		}))
+		tc := ts.connect()
+		tc.greet()
+
+		reqStream := tc.newStream(streamTypeRequest)
+		reqStream.writeHeaders(requestHeader(nil))
+		reqStream.writeData([]byte("one"))
+
+		time.Sleep(time.Second)
+		reqStream.writeData([]byte("two")) // T+1.
+		synctest.Wait()
+
+		time.Sleep(time.Second)
+		reqStream.writeData([]byte("three")) // T+2.
+		synctest.Wait()
+
+		time.Sleep(4 * time.Second) // Advance to T+6 for server handler to complete.
+	})
+}
+
 type testServer struct {
 	t  testing.TB
-	s  *Server
+	s  *server
 	tn testNet
 	*testQUICEndpoint
 
@@ -890,16 +1474,16 @@ func newTestServer(t testing.TB, handler http.Handler) *testServer {
 	t.Helper()
 	ts := &testServer{
 		t: t,
-		s: &Server{
-			Config: &quic.Config{
+		s: &server{
+			config: &quic.Config{
 				TLSConfig: testTLSConfig,
 			},
-			Handler: handler,
+			handler: handler,
 		},
 	}
-	e := ts.tn.newQUICEndpoint(t, ts.s.Config)
+	e := ts.tn.newQUICEndpoint(t, ts.s.config)
 	ts.addr = e.LocalAddr()
-	go ts.s.Serve(e)
+	go ts.s.serve(e)
 	return ts
 }
 

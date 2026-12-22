@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"golang.org/x/net/internal/quic/quicwire"
 )
@@ -393,48 +395,70 @@ func TestStreamReceive(t *testing.T) {
 			wantEOF: true,
 		}},
 	}} {
-		testStreamTypesSynctest(t, test.name, func(t *testing.T, styp streamType) {
-			tc := newTestConn(t, serverSide)
-			tc.handshake()
-			sid := newStreamID(clientSide, styp, 0)
-			var s *Stream
-			got := make([]byte, len(want))
-			var total int
-			for _, f := range test.frames {
-				t.Logf("receive [%v,%v)", f.start, f.end)
-				tc.writeFrames(packetType1RTT, debugFrameStream{
-					id:   sid,
-					off:  f.start,
-					data: want[f.start:f.end],
-					fin:  f.fin,
-				})
-				if s == nil {
-					s = tc.acceptStream()
-				}
-				for {
-					n, err := s.Read(got[total:])
-					t.Logf("s.Read() = %v, %v", n, err)
-					total += n
-					if f.wantEOF && err != io.EOF {
-						t.Fatalf("Read() error = %v; want io.EOF", err)
-					}
-					if !f.wantEOF && err == io.EOF {
-						t.Fatalf("Read() error = io.EOF, want something else")
-					}
-					if err != nil {
-						break
-					}
-				}
-				if total != f.want {
-					t.Fatalf("total bytes read = %v, want %v", total, f.want)
-				}
-				for i := 0; i < total; i++ {
-					if got[i] != want[i] {
-						t.Fatalf("byte %v differs: got %v, want %v", i, got[i], want[i])
-					}
-				}
+		for _, buffered := range []bool{true, false} {
+			name := test.name
+			if buffered {
+				name += "/buffered"
+			} else {
+				name += "/unbuffered"
 			}
-		})
+			testStreamTypesSynctest(t, name, func(t *testing.T, styp streamType) {
+				tc := newTestConn(t, serverSide)
+				tc.handshake()
+				sid := newStreamID(clientSide, styp, 0)
+				var s *Stream
+				got := make([]byte, len(want))
+				var total int
+
+				// readAndVerify reads all the data that has been buffered in s
+				// so far, and verifies whether it contains the expected bytes
+				// and EOF.
+				readAndVerify := func(wantEOF bool, wantTotal int) {
+					for {
+						n, err := s.Read(got[total:])
+						t.Logf("s.Read() = %v, %v", n, err)
+						total += n
+						if wantEOF && err != io.EOF {
+							t.Fatalf("Read() error = %v; want io.EOF", err)
+						}
+						if !wantEOF && err == io.EOF {
+							t.Fatalf("Read() error = io.EOF, want something else")
+						}
+						if err != nil {
+							break
+						}
+					}
+					if total != wantTotal {
+						t.Fatalf("total bytes read = %v, want %v", total, wantTotal)
+					}
+					for i := 0; i < total; i++ {
+						if got[i] != want[i] {
+							t.Fatalf("byte %v differs: got %v, want %v", i, got[i], want[i])
+						}
+					}
+				}
+
+				for _, f := range test.frames {
+					t.Logf("receive [%v,%v)", f.start, f.end)
+					tc.writeFrames(packetType1RTT, debugFrameStream{
+						id:   sid,
+						off:  f.start,
+						data: want[f.start:f.end],
+						fin:  f.fin,
+					})
+					if s == nil {
+						s = tc.acceptStream()
+					}
+					if !buffered {
+						readAndVerify(f.wantEOF, f.want)
+					}
+				}
+				if buffered {
+					finalFrame := test.frames[len(test.frames)-1]
+					readAndVerify(finalFrame.wantEOF, finalFrame.want)
+				}
+			})
+		}
 	}
 
 }
@@ -1062,6 +1086,30 @@ func testStreamWriteMoreThanOnePacketOfData(t *testing.T) {
 	}
 }
 
+func TestStreamResetWithUnsentData(t *testing.T) {
+	synctest.Test(t, testStreamResetWithUnsentData)
+}
+func testStreamResetWithUnsentData(t *testing.T) {
+	tc, s := newTestConnAndLocalStream(t, clientSide, uniStream,
+		func(p *transportParameters) {
+			p.initialMaxStreamsUni = maxStreamsLimit
+			p.initialMaxData = 0
+			p.initialMaxStreamDataUni = 1000
+		})
+
+	s.Write([]byte("data"))
+	s.Flush()
+	tc.wantIdle("data is blocked by connection-level flow control")
+
+	s.Reset(0)
+	tc.wantFrame("stream is reset",
+		packetType1RTT, debugFrameResetStream{
+			id:        s.id,
+			code:      0,
+			finalSize: 0, // We sent no bytes.
+		})
+}
+
 func TestStreamCloseWaitsForAcks(t *testing.T) {
 	synctest.Test(t, testStreamCloseWaitsForAcks)
 }
@@ -1526,6 +1574,97 @@ func TestStreamFlushImplicitLargerThanBuffer(t *testing.T) {
 				data: want[8:],
 			})
 	})
+}
+
+// Test a race condition where the stream read buffer is rewritten
+// by a resent packet while being read.
+func TestStreamInbufReadRace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc, s := newTestConnAndLocalStream(t, clientSide, bidiStream,
+			permissiveTransportParameters)
+
+		// Read from the stream, one byte at a time.
+		// The first read moves the first chunk of stream data into s.inbuf.
+		s.SetReadContext(t.Context()) // make reads blocking again
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		wg.Go(func() {
+			for {
+				_, err := s.Read(make([]byte, 1))
+				if err != nil {
+					break
+				}
+
+				// This sleep gives the writer below a chance to resend
+				// the stream data. This happens deterministically, because
+				// we're using fake time in a synctest bubble.
+				// The sleep does not create a happens-before relationship.
+				// so the race detector can still catch any missing synchronization.
+				time.Sleep(time.Nanosecond)
+			}
+		})
+
+		// Write the same data frame several times.
+		data := make([]byte, 100)
+		for range 10 {
+			tc.writeFrames(packetType1RTT, debugFrameStream{
+				id:   s.id,
+				off:  0,
+				data: data,
+			})
+			time.Sleep(1 * time.Nanosecond)
+		}
+		// End the stream.
+		tc.writeFrames(packetType1RTT, debugFrameStream{
+			id:  s.id,
+			off: int64(len(data)),
+			fin: true,
+		})
+	})
+}
+
+// TestStreamWriteHappensBeforeRead verifies that a write to a stream
+// establishes a happens-before relationship with a read from the stream, as
+// seen by the race detector.
+func TestStreamWriteHappensBeforeRead(t *testing.T) {
+	// Use real UDP sockets via newLocalConnPair to avoid the synchronization
+	// inherent in the channel-based testConn infrastructure.
+	cli, srv := newLocalConnPair(t, &Config{}, &Config{})
+	var written bool
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Go(func() {
+		s, err := srv.AcceptStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		if _, err := io.ReadFull(s, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Access shared variable after reading from stream. If the stream read
+		// doesn't establish happens-before with the stream write, this will be
+		// flagged as a data race.
+		if !written {
+			t.Error("written is false, want true")
+		}
+	})
+
+	s, err := cli.NewSendOnlyStream(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	written = true // Write shared variable
+	// Write to stream. This should happen-before the read of x in the
+	// goroutine.
+	_, err = s.Write([]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 type streamSide string

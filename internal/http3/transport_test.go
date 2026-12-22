@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"reflect"
 	"slices"
@@ -31,6 +32,111 @@ func TestTransportServerCreatesBidirectionalStream(t *testing.T) {
 		st := tc.newStream(streamTypeRequest)
 		st.Flush()
 		tc.wantClosed("after server creates bidi stream", errH3StreamCreationError)
+	})
+}
+
+func TestClientConnMethods(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var called bool
+		hook := func() {
+			if called {
+				t.Error("state hook was unexpectedly called")
+			}
+			called = true
+		}
+		verifyHookWasCalled := func() {
+			if !called {
+				t.Error("state hook was unexpectedly not called")
+			}
+			called = false
+		}
+		tc := newTestClientConnWithHook(t, hook)
+		tc.greet()
+
+		// Initial state after establishing connection.
+		if err := tc.cc.Err(); err != nil {
+			t.Errorf("cc.Err() = %v, want nil", err)
+		}
+		if avail := tc.cc.Available(); avail != math.MaxInt {
+			t.Errorf("cc.Available() = %v, want %v", avail, math.MaxInt)
+		}
+		if inFlight := tc.cc.InFlight(); inFlight != 0 {
+			t.Errorf("cc.InFlight() = %v, want 0", inFlight)
+		}
+
+		// Release, with Reserve before and without.
+		for _, reserveBefore := range []bool{true, false} {
+			if reserveBefore {
+				if err := tc.cc.Reserve(); err != nil {
+					t.Fatalf("cc.Reserve() failed: %v", err)
+				}
+				if avail := tc.cc.Available(); avail != math.MaxInt {
+					t.Errorf("after Reserve, cc.Available() = %v, want %v", avail, math.MaxInt)
+				}
+				if inFlight := tc.cc.InFlight(); inFlight != 1 {
+					t.Errorf("after Reserve, cc.InFlight() = %v, want 1", inFlight)
+				}
+			}
+			tc.cc.Release()
+			if avail := tc.cc.Available(); avail != math.MaxInt {
+				t.Errorf("after Release, cc.Available() = %v, want %v", avail, math.MaxInt)
+			}
+			if inFlight := tc.cc.InFlight(); inFlight != 0 {
+				t.Errorf("after Release, cc.InFlight() = %v, want 0", inFlight)
+			}
+		}
+
+		// RoundTrip, with Reserve before and without.
+		for _, reserveBefore := range []bool{true, false} {
+			if reserveBefore {
+				if err := tc.cc.Reserve(); err != nil {
+					t.Fatalf("cc.Reserve() failed: %v", err)
+				}
+				if avail := tc.cc.Available(); avail != math.MaxInt {
+					t.Errorf("after Reserve, cc.Available() = %v, want %v", avail, math.MaxInt)
+				}
+				if inFlight := tc.cc.InFlight(); inFlight != 1 {
+					t.Errorf("after Reserve, cc.InFlight() = %v, want 1", inFlight)
+				}
+			}
+			req, _ := http.NewRequest("GET", "https://example.com/", nil)
+			rt := tc.roundTrip(req)
+			if avail := tc.cc.Available(); avail != math.MaxInt {
+				t.Errorf("after RoundTrip, cc.Available() = %v, want %v", avail, math.MaxInt)
+			}
+			st := tc.wantStream(streamTypeRequest)
+			st.wantHeaders(nil)
+			st.writeHeaders(http.Header{":status": []string{"200"}})
+			resp := rt.response()
+			if resp.StatusCode != 200 {
+				t.Errorf("resp.StatusCode = %v, want 200", resp.StatusCode)
+			}
+			if inFlight := tc.cc.InFlight(); inFlight != 1 { // InFlight should decrement only after the body is closed.
+				t.Errorf("before body close, cc.InFlight() = %v, want 1", inFlight)
+			}
+			resp.Body.Close()
+			if inFlight := tc.cc.InFlight(); inFlight != 0 {
+				t.Errorf("after body close, cc.InFlight() = %v, want 0", inFlight)
+			}
+			verifyHookWasCalled()
+		}
+
+		// Connection closure.
+		if err := tc.cc.Reserve(); err != nil {
+			t.Fatalf("cc.Reserve() failed: %v", err)
+		}
+		tc.cc.Close()
+		synctest.Wait()
+		verifyHookWasCalled()
+		if err := tc.cc.Err(); err == nil {
+			t.Error("after connection is closed, cc.Err() = nil, want err")
+		}
+		if avail := tc.cc.Available(); avail != 0 {
+			t.Errorf("after connection is closed, cc.Available() = %v, want 0", avail)
+		}
+		if inFlight := tc.cc.InFlight(); inFlight != 0 {
+			t.Errorf("after connection is closed, cc.InFlight() = %v, want 0", inFlight)
+		}
 	})
 }
 
@@ -98,7 +204,7 @@ func (tq *testQUICConn) newStream(stype streamType) *testQUICStream {
 	return newTestQUICStream(tq.t, st)
 }
 
-// wantNotClosed asserts that the peer has not closed the connectioln.
+// wantNotClosed asserts that the peer has not closed the connection.
 func (tq *testQUICConn) wantNotClosed(reason string) {
 	t := tq.t
 	t.Helper()
@@ -160,9 +266,7 @@ func (ts *testQUICStream) wantIdle(reason string) {
 	ts.t.Helper()
 	synctest.Wait()
 	qs := ts.stream.stream
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	qs.SetReadContext(ctx)
+	qs.SetReadContext(canceledCtx)
 	if _, err := qs.Read(make([]byte, 1)); !errors.Is(err, context.Canceled) {
 		ts.t.Fatalf("%v: want stream to be idle, but stream has content", reason)
 	}
@@ -186,6 +290,7 @@ func (ts *testQUICStream) wantFrameHeader(reason string, wantType frameType) {
 // If want is nil, the contents of the frame are ignored.
 func (ts *testQUICStream) wantHeaders(want http.Header) {
 	ts.t.Helper()
+	synctest.Wait()
 	ftype, err := ts.readFrameHeader()
 	if err != nil {
 		ts.t.Fatalf("want HEADERS frame, got error: %v", err)
@@ -221,6 +326,7 @@ func (ts *testQUICStream) wantHeaders(want http.Header) {
 // in want are ignored.
 func (ts *testQUICStream) wantSomeHeaders(want http.Header) {
 	ts.t.Helper()
+	synctest.Wait()
 	ftype, err := ts.readFrameHeader()
 	if err != nil {
 		ts.t.Fatalf("want HEADERS frame, got error: %v", err)
@@ -277,6 +383,38 @@ func (ts *testQUICStream) writeHeaders(h http.Header) {
 	}
 }
 
+// writeHeadersRaw is just like writeHeaders, but avoids qpackEncoder.encode,
+// which will automatically make sure that headers are encoded correctly, e.g.
+// making field names all lowercase, skipping non-ASCII names.
+// This method can be used to test that we properly reject invalid headers.
+func (ts *testQUICStream) writeHeadersRaw(h http.Header) {
+	ts.t.Helper()
+	var b []byte
+	b = appendPrefixedInt(b, 0, 8, 0) // Required Insert Count
+	b = appendPrefixedInt(b, 0, 7, 0) // Delta Base
+
+	names := slices.Collect(maps.Keys(h))
+	slices.Sort(names)
+	for _, k := range names {
+		for _, v := range h[k] {
+			if i, ok := staticTableByNameValue[tableEntry{k, v}]; ok {
+				b = appendIndexedFieldLine(b, staticTable, i)
+			} else if i, ok := staticTableByName[k]; ok {
+				b = appendLiteralFieldLineWithNameReference(b, staticTable, mayIndex, i, v)
+			} else {
+				b = appendLiteralFieldLineWithLiteralName(b, mayIndex, k, v)
+			}
+		}
+	}
+	headers := b
+	ts.writeVarint(int64(frameTypeHeaders))
+	ts.writeVarint(int64(len(headers)))
+	ts.Write(headers)
+	if err := ts.Flush(); err != nil {
+		ts.t.Fatalf("flushing HEADERS frame: %v", err)
+	}
+}
+
 func (ts *testQUICStream) writeData(b []byte) {
 	ts.t.Helper()
 	ts.writeVarint(int64(frameTypeData))
@@ -321,7 +459,7 @@ func (ts *testQUICStream) wantClosed(reason string) {
 func (ts *testQUICStream) wantError(want quic.StreamErrorCode) {
 	ts.t.Helper()
 	synctest.Wait()
-	_, err := ts.stream.stream.ReadByte()
+	_, err := ts.ReadByte()
 	if err == nil {
 		ts.t.Fatalf("successfully read from stream; want stream error code %v", want)
 	}
@@ -331,6 +469,36 @@ func (ts *testQUICStream) wantError(want quic.StreamErrorCode) {
 	}
 	if got != want {
 		ts.t.Fatalf("stream error code = %v; want %v", got, want)
+	}
+}
+
+func (ts *testQUICStream) wantSettings(f func(settingType, value int64) error) {
+	ts.t.Helper()
+	synctest.Wait()
+	if f == nil {
+		f = func(settingType, value int64) error { return nil }
+	}
+	if err := ts.readSettings(f); err != nil {
+		ts.t.Fatalf("f returned an error: %v", err)
+	}
+}
+
+func (ts *testQUICStream) wantGoaway(wantID int64) {
+	ts.t.Helper()
+	synctest.Wait()
+	ftype, err := ts.readFrameHeader()
+	if err != nil {
+		ts.t.Fatalf("want GOAWAY frame, got error: %v", err)
+	}
+	if ftype != frameTypeGoaway {
+		ts.t.Fatalf("want GOAWAY frame, got: %v", ftype)
+	}
+	gotID, err := ts.readVarint()
+	if err != nil {
+		ts.t.Fatalf("failed reading GOAWAY frame, got error: %v", err)
+	}
+	if gotID != wantID {
+		ts.t.Fatalf("got stream ID %v from GOAWAY frame, want %v stream ID", gotID, wantID)
 	}
 }
 
@@ -370,24 +538,26 @@ func (ts *testQUICStream) Flush() error {
 
 // A testClientConn is a ClientConn on a test network.
 type testClientConn struct {
-	tr *Transport
-	cc *ClientConn
+	tr *transport
+	cc *clientConn
 
 	// *testQUICConn is the server half of the connection.
 	*testQUICConn
 	control *testQUICStream
 }
 
-func newTestClientConn(t testing.TB) *testClientConn {
+func newTestClientConnWithHook(t testing.TB, stateHook func()) *testClientConn {
 	e1, e2 := newQUICEndpointPair(t)
-	tr := &Transport{
-		Endpoint: e1,
-		Config: &quic.Config{
+	tr := &transport{
+		endpoint: e1,
+		config: &quic.Config{
 			TLSConfig: testTLSConfig,
 		},
+		tr1:         new(http.Transport),
+		activeConns: make(map[*clientConn]struct{}),
 	}
 
-	cc, err := tr.Dial(t.Context(), e2.LocalAddr().String())
+	cc, err := tr.dial(t.Context(), e2.LocalAddr().String(), stateHook)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,6 +576,10 @@ func newTestClientConn(t testing.TB) *testClientConn {
 	}
 	synctest.Wait()
 	return tc
+}
+
+func newTestClientConn(t testing.TB) *testClientConn {
+	return newTestClientConnWithHook(t, nil)
 }
 
 // greet performs initial connection handshaking with the client.
@@ -523,11 +697,3 @@ func (tc *testClientConn) roundTrip(req *http.Request) *testRoundTrip {
 	}()
 	return rt
 }
-
-// canceledCtx is a canceled Context.
-// Used for performing non-blocking QUIC operations.
-var canceledCtx = func() context.Context {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	return ctx
-}()
